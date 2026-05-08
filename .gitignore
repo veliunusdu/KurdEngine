@@ -1,0 +1,32 @@
+# Environment & Keys
+.env
+
+# Databases
+*.db
+*.db-journal
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+
+# Large Data & Result Files
+master.json
+errors.log
+*.log
+
+# Corpus & PDFs
+# We ignore the contents but keep the directories
+pdfs/*
+!pdfs/.gitkeep
+corpus/*
+!corpus/.gitkeep
+
+# Keep the stress test for future verification
+!corpus/test_stress.txt
