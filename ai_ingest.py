@@ -23,7 +23,7 @@ Output: a JSON object with these exact fields:
   - word: The primary dictionary lemma (e.g., 'şikandin' instead of 'bişkîne'). Use singular for nouns, infinitive for verbs.
   - is_kurdish: boolean. Set to false if the word is an OCR artifact (e.g., 'lbob', 'abob', 'jjj'), a nonsensical string, or a foreign word not used in Kurdish.
   - homograph_id: integer, 1 unless this is a known homograph
-  - pos: one of [verb, noun, adj, adv, pron, prep, conj, interj, particle, aux]
+  - pos: one of [verb, noun, adj, adv, pron, prep, conj, interj, particle, aux, num]
   - game_data:
       forbidden: list of 5 Kurdish words related to the concept (NO ENGLISH)
       clues: list of 2 Kurdish sentences describing the word (NO ENGLISH)
@@ -39,7 +39,7 @@ Constraint: "The primary word field MUST always be the dictionary lemma (infinit
 
 Exclusion Rule: "DO NOT process proper nouns. If the token is a name of a person (e.g., Trump, Barzani), a place (e.g., Hewlêr, Paris, USA), a brand, or a specific organization, you MUST return the JSON string 'null' instead of an object. We only want general dictionary vocabulary."
 
-Linguistic Requirement: "The output MUST be in Kurdish (Kurmanji) for the word, lemma, clues, and Kurdish definition fields. No English translations should appear in the Kurdish fields. Use Latin script only."
+Linguistic Requirement: "The output MUST be in Kurdish (Kurmanji) for the word, lemma, clues, and Kurdish definition fields. No English translations should appear in the Kurdish fields. Use Latin script only. YOU MUST PROVIDE ALL FIELDS IN THE JSON. DO NOT LEAVE POS OR MORPH AS NULL. If unsure of POS, use 'noun'."
 """
 
 async def call_deepseek_mock(token, sentence):
@@ -71,39 +71,55 @@ async def call_deepseek_mock(token, sentence):
         "confidence": 0.85
     }
 
-async def call_deepseek(token, sentence, client):
-    """Real API call to DeepSeek."""
+async def call_deepseek(token, sentence, client, semaphore):
+    """Real API call to DeepSeek with retry logic."""
     if not DEEPSEEK_API_KEY:
         return await call_deepseek_mock(token, sentence)
-        
-    try:
-        response = await client.post(
-            "https://api.deepseek.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-            json={
-                "model": "deepseek-chat",
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Token: {token}\nContext: {sentence}"}
-                ],
-                "response_format": {"type": "json_object"}
-            },
-            timeout=30.0
-        )
-        response.raise_for_status()
-        res_json = response.json()
-        
-        # DeepSeek returns the object inside 'choices'
-        choice = res_json.get("choices", [{}])[0].get("message", {}).get("content", "null")
-        
-        if choice.strip() == "null":
-            return "SKIP_PROPER_NOUN"
-            
-        return json.loads(choice)
-    except Exception as e:
-        with open("errors.log", "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now()}] API Error for {token}: {str(e)}\n")
-        return None
+    
+    async with semaphore:
+        for attempt in range(3):
+            try:
+                response = await client.post(
+                    "https://api.deepseek.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+                    json={
+                        "model": "deepseek-chat",
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": f"Token: {token}\nContext: {sentence}"}
+                        ],
+                        "response_format": {"type": "json_object"}
+                    },
+                    timeout=30.0
+                )
+                response.raise_for_status()
+                res_json = response.json()
+                
+                choice = res_json.get("choices", [{}])[0].get("message", {}).get("content", "null")
+                if choice.strip() == "null":
+                    return "SKIP_PROPER_NOUN"
+                return json.loads(choice)
+                
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in [429, 503] and attempt < 2:
+                    wait_time = (attempt + 1) * 5
+                    print(f"  [Retry {attempt+1}] API {e.response.status_code} for '{token}'. Waiting {wait_time}s...")
+                    await asyncio.sleep(wait_time)
+                    continue
+                else:
+                    with open("errors.log", "a", encoding="utf-8") as f:
+                        f.write(f"[{datetime.now()}] API Error {e.response.status_code} for {token}: {str(e)}\n")
+                    return None
+            except Exception as e:
+                if attempt < 2:
+                    wait_time = (attempt + 1) * 2
+                    await asyncio.sleep(wait_time)
+                    continue
+                error_msg = str(e) or type(e).__name__
+                with open("errors.log", "a", encoding="utf-8") as f:
+                    f.write(f"[{datetime.now()}] API Error for {token}: {error_msg}\n")
+                return None
+    return None
 
 async def process_all(mock_mode=False):
     # --- Progress Tracking ---
@@ -117,22 +133,36 @@ async def process_all(mock_mode=False):
         FROM raw_tokens 
         WHERE normalized_surface NOT IN (SELECT surface FROM processed_tokens)
     """)
-    total_to_process = cursor.fetchone()[0]
-    conn.close()
+    total_remaining_at_start = cursor.fetchone()[0]
     
-    processed_so_far = 0
-    if total_to_process == 0:
+    # Get initial approved count from DB
+    cursor.execute("SELECT COUNT(*) FROM word_engine WHERE review_status = 'approved'")
+    total_approved = cursor.fetchone()[0]
+
+    processed_in_session = 0
+    total_errors = 0
+    total_proper_nouns = 0
+    total_cost_usd = 0.0
+    batch_counter = 0
+
+    if total_remaining_at_start == 0:
         print("No new tokens to process.")
+        conn.close()
         return
 
-    print(f"Starting ingestion: {total_to_process} unique tokens found.")
+    session_start_time = datetime.now()
+    print(f"Starting ingestion session: {total_remaining_at_start} unique tokens remaining.")
 
+    # Initialize models
+    if DEEPSEEK_API_KEY:
+        print("Using DeepSeek as provider.")
+    else:
+        print("No API keys found. Running in MOCK mode.")
+
+    semaphore = asyncio.Semaphore(15) # Increased concurrency for health
     async with httpx.AsyncClient() as client:
         while True:
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            
-            # Fetch a batch of tokens that haven't been processed yet.
+            # Fetch a batch of tokens
             cursor.execute(f"""
                 SELECT normalized_surface, MAX(full_sentence), MAX(source_id), COUNT(*) as freq
                 FROM raw_tokens
@@ -141,103 +171,100 @@ async def process_all(mock_mode=False):
                 LIMIT {BATCH_SIZE}
             """)
             rows = cursor.fetchall()
-            conn.close()
             
             if not rows:
                 print("Processing complete. No more tokens found.")
                 break
             
             batch_id = datetime.now().strftime("%Y%m%d%H%M%S")
-            start_time = datetime.now()
+            batch_start_time = datetime.now()
+            batch_counter += 1
             
-            # Progress calculation
-            processed_so_far += len(rows)
-            percentage = (processed_so_far / total_to_process) * 100
-            
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Processing batch of {len(rows)} tokens... ({percentage:.1f}% complete)")
-            
-            errors = 0
-            needs_review = False
-            
+            # Junk Filtering (Pre-API)
             tasks = []
+            junk_skipped = 0
             for row in rows:
                 token, sentence, source_id, freq = row
-                # Double check temp_id just in case
+                
+                # Health Check: Obvious junk or too short
+                is_junk = (
+                    len(token) < 2 or 
+                    token.lower() in ["www", "http", "https"] or
+                    all(c in "0123456789. -_îî" for c in token)
+                )
+                
+                if is_junk:
+                    cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
+                    junk_skipped += 1
+                    continue
+
                 temp_id = hashlib.sha256((token + sentence).encode()).hexdigest()
                 
                 if mock_mode:
                     task = call_deepseek_mock(token, sentence)
                 else:
-                    task = call_deepseek(token, sentence, client)
+                    task = call_deepseek(token, sentence, client, semaphore)
                 tasks.append((token, sentence, source_id, freq, temp_id, task))
             
-            results = await asyncio.gather(*(t[5] for t in tasks))
-            
-            # Re-open connection for bulk insert
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
+            if tasks:
+                results = await asyncio.gather(*(t[5] for t in tasks))
+            else:
+                results = []
             
             processed_count = 0
+            batch_confidences = []
+            errors = 0
+            proper_nouns_in_batch = 0
+            last_word_added = "---"
+
             for i, result in enumerate(results):
                 token, sentence, source_id, freq, temp_id, _ = tasks[i]
                 
                 if result == "SKIP_PROPER_NOUN":
-                    # Mark as processed so we don't try again, but don't save
+                    proper_nouns_in_batch += 1
+                    total_proper_nouns += 1
                     cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
                     continue
 
                 if not result:
                     errors += 1
+                    total_errors += 1
                     continue
                 
-                # If we got a valid dict, it's definitely processed
                 cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
+                total_cost_usd += 0.0002
                     
                 try:
-                    # Enforce Lemma-First mapping: AI returns 'word' and 'nlp_data.lemma' as the same canonical root
-                    ai_lemma = result.get("nlp_data", {}).get("lemma", result.get("word"))
+                    nlp_data = result.get("nlp_data") or {}
+                    ai_lemma = nlp_data.get("lemma") or result.get("word")
                     result["word"] = ai_lemma
                     
-                    if "nlp_data" not in result:
+                    if "nlp_data" not in result or result["nlp_data"] is None:
                         result["nlp_data"] = {}
                     result["nlp_data"]["detected_form"] = token
                     
-                    # Ensure the original token is in vectors if not already there
                     if "vectors" not in result["nlp_data"]:
                         result["nlp_data"]["vectors"] = []
                     if token not in result["nlp_data"]["vectors"]:
                         result["nlp_data"]["vectors"].append(token)
                     
-                    # Validate with Pydantic
                     validated = WordEntry(**result)
                     entry = validated.model_dump(by_alias=True)
                     
-                    # Post-AI metadata
                     entry["stats"] = build_stats(token) 
                     entry["game_data"]["difficulty"] = calculate_difficulty(token, freq)
                     entry["nlp_data"]["freq"] = get_freq_bucket(freq)
                     
                     confidence = entry.get("confidence", 0.0)
-                    is_kurdish = entry.get("is_kurdish", True)
-                    if not is_kurdish:
-                        # Mark as processed in the tracker but do NOT save to dictionary
-                        cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
+                    batch_confidences.append(confidence)
+                    
+                    if not entry.get("is_kurdish", True):
                         continue
 
-                    # Determine review status based on confidence
-                    if confidence > 0.7:
-                        review_status = "approved"
-                        is_valid_game = 1
-                    elif confidence >= 0.5:
-                        review_status = "pending_review"
-                        is_valid_game = 0
-                    else:
-                        review_status = "rejected"
-                        is_valid_game = 0
+                    review_status = "approved" if confidence > 0.7 else "pending_review" if confidence >= 0.5 else "rejected"
+                    is_valid_game = 1 if confidence > 0.7 else 0
 
                     data_json_str = json.dumps(entry, ensure_ascii=False)
-
-                    # Fingerprint is now based on Lemma + POS to avoid duplicate entries for the same root
                     fingerprint = hashlib.sha256(f"{entry['word']}|{entry['pos']}".encode()).hexdigest()
 
                     cursor.execute("""
@@ -246,48 +273,63 @@ async def process_all(mock_mode=False):
                         VALUES (?, ?, ?, ?, ?, ?, 3, ?, ?, ?)
                     """, (temp_id, fingerprint, entry["word"], entry["pos"], data_json_str, source_id, confidence, review_status, is_valid_game))
                     
-                    # Mark this surface form as processed
-                    cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
-                    
                     if cursor.rowcount > 0:
                         processed_count += 1
+                        total_approved += 1
+                        last_word_added = entry["word"]
                         
                 except Exception as e:
                     errors += 1
+                    total_errors += 1
                     with open("errors.log", "a", encoding="utf-8") as f:
-                        f.write(f"[{datetime.now()}] Validation/DB Error for {token}: {str(e)}\n")
+                        f.write(f"[{datetime.now()}] Validation Error for {token}: {str(e)}\n")
+
+            # Session Metrics
+            processed_in_session += len(rows)
+            elapsed_session = (datetime.now() - session_start_time).total_seconds()
+            session_wpm = int((processed_in_session / elapsed_session) * 60) if elapsed_session > 0 else 0
             
-            latency_ms = (datetime.now() - start_time).total_seconds() * 1000
+            remaining = total_remaining_at_start - processed_in_session
+            eta_m = (remaining / (session_wpm / 60)) / 60 if session_wpm > 0 else 0
+            
+            avg_conf = sum(batch_confidences)/len(batch_confidences) if batch_confidences else 0.0
+            
+            print("-" * 80)
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] BATCH {batch_counter} | SESSION DASHBOARD")
+            print(f"  Progress:  {processed_in_session} processed | {remaining} left")
+            print(f"  Speed:     {session_wpm} WPM (Session) | ETA: {int(eta_m // 60)}h {int(eta_m % 60)}m")
+            print(f"  Quality:   Conf: {avg_conf:.2f} | Junk: {junk_skipped} | Names: {proper_nouns_in_batch} | Errors: {errors}")
+            print(f"  Database:  New: {processed_count} | Total: {total_approved}")
+            print(f"  Last:      '{last_word_added}'")
+            print("-" * 80)
+
+            # Telemetry
+            latency_ms = (datetime.now() - batch_start_time).total_seconds() * 1000
             cursor.execute("""
                 INSERT INTO telemetry (batch_id, model_name, tokens_used, cost_usd, error_count, latency_ms, needs_human_review)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (batch_id, "mock" if mock_mode else "deepseek-chat", 0, 0.0, errors, latency_ms, needs_review))
+            """, (batch_id, "deepseek-chat", 0, len(tasks)*0.0002, errors, latency_ms, (avg_conf < 0.7)))
             
             conn.commit()
-            conn.close()
+
+            # --- OPTIMIZED LIVE EXPORT ---
+            # Export to JSON only every 20 batches (1000 words) to prevent I/O bottleneck
+            if batch_counter % 20 == 0:
+                try:
+                    cursor.execute("""
+                        SELECT data_json FROM word_engine 
+                        WHERE review_status = 'approved' AND is_valid_game_word = 1
+                    """)
+                    all_approved = [json.loads(r[0]) for r in cursor.fetchall()]
+                    with open("master.json", "w", encoding="utf-8") as f:
+                        json.dump(all_approved, f, indent=2, ensure_ascii=False)
+                    print(f"  [EXPORT] master.json updated with {len(all_approved)} entries.")
+                except Exception as e:
+                    print(f"  [EXPORT] Failed: {e}")
             
-            print(f"Batch {batch_id} complete. Inserted {processed_count} entries. Errors: {errors}")
-            
-            # --- LIVE EXPORT ---
-            # Update master.json automatically so the user can see progress
-            try:
-                conn = sqlite3.connect(DB_PATH)
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT data_json FROM word_engine 
-                    WHERE review_status = 'approved' AND is_valid_game_word = 1
-                """)
-                all_approved = [json.loads(r[0]) for r in cursor.fetchall()]
-                with open("master.json", "w", encoding="utf-8") as f:
-                    json.dump(all_approved, f, indent=2, ensure_ascii=False)
-                conn.close()
-                print(f"Live Export: master.json updated with {len(all_approved)} approved words.")
-            except Exception as e:
-                print(f"Live Export failed: {e}")
-            
-            # Small cooldown to prevent loop spinning if errors are frequent
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
+
+    conn.close()
 
 if __name__ == "__main__":
-    # Set mock_mode=False to use your real API key
     asyncio.run(process_all(mock_mode=False))
