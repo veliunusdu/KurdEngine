@@ -6,6 +6,7 @@ import asyncio
 import httpx
 import ctypes
 import time
+import re
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -46,11 +47,12 @@ Constraint: "The primary word field MUST always be the dictionary lemma (infinit
 
 Exclusion Rule: "DO NOT process proper nouns. If the token is a name of a person (e.g., Trump, Barzani), a place (e.g., Hewlêr, Paris, USA), a brand, or a specific organization, you MUST return the JSON string 'null' instead of an object. We only want general dictionary vocabulary."
 
-Linguistic Requirement: "The output MUST be in Kurdish (Kurmanji) for the word, lemma, clues, and Kurdish definition fields. No English translations should appear in the Kurdish fields. Use Latin script only. IMPORTANT: If the input token is clearly Turkish (e.g., 'uçak', 'boyun') or English (e.g., 'remove'), you must set 'is_kurdish' to false."
+Strict Linguistic Filtering: "As a Kurdish (Kurmanji) lexicographer, you MUST be extremely strict. If a word is clearly a Turkish or English word that has been slightly modified (e.g., 'kîdded' for 'kidded', 'anlamlî' for 'anlamlı', 'karakol' for 'police station'), you MUST set 'is_kurdish' to false. Even if the word is commonly used as a slang or loanword, if it is not a core part of the Kurmanji vocabulary or has a well-known Kurdish equivalent (e.g., 'karakol' -> 'qereqol', 'belediye' -> 'şaredarî'), mark it as false. We want a pure Kurdish dictionary."
 
 Enrichment Mode: "If a 'Dictionary Entry' is provided in the input, use it as the DEFINITIVE source of truth for meanings and translations. Extract the translations directly from it and map them to the JSON structure."
 YOU MUST PROVIDE ALL FIELDS IN THE JSON. DO NOT LEAVE POS OR MORPH AS NULL. If unsure of POS, use 'noun'."
 """
+
 
 async def call_deepseek_mock(token, sentence):
     """Mock API call for testing."""
@@ -94,7 +96,14 @@ async def call_deepseek(token, sentence, client, semaphore, dictionary_entry=Non
                 choice = res_json.get("choices", [{}])[0].get("message", {}).get("content", "null")
                 if choice.strip() == "null":
                     return "SKIP_PROPER_NOUN"
-                return json.loads(choice)
+                try:
+                    return json.loads(choice)
+                except json.JSONDecodeError:
+                    # Try to find JSON block if AI wrapped it in markdown
+                    match = re.search(r'\{.*\}', choice, re.DOTALL)
+                    if match:
+                        return json.loads(match.group())
+                    raise
             except Exception as e:
                 if attempt < 2:
                     wait_time = (attempt + 1) * 2
@@ -104,16 +113,64 @@ async def call_deepseek(token, sentence, client, semaphore, dictionary_entry=Non
                     f.write(f"[{datetime.now()}] API Error for {token}: {str(e)}\n")
                 return None
 
-async def process_all(mock_mode=False):
+def is_likely_foreign(token: str) -> bool:
+    """Detects words that look like 'Kurdified' English or Turkish words."""
+    token = token.lower()
+    
+    # 1. Turkish-only characters
+    if any(c in "ğüöı" for c in token):
+        return True
+        
+    # 2. English-like endings (Kurdified)
+    # Most Kurdish words don't end in 'ed' (except 'sed', 'qed')
+    if len(token) > 4:
+        if token.endswith("ed") and token not in ["miqed"]:
+            return True
+        if token.endswith("îng") or token.endswith("îon") or token.endswith("ness"):
+            return True
+
+    # 3. Double consonants check
+    # In Kurdish, double consonants are rare in roots.
+    # We allow 'kk' if it's part of a compound verb with 'kirin' (e.g. yekkirin)
+    if re.search(r'(dd|tt|pp|bb|gg)', token):
+        if token not in ["maddî", "madde", "muddet", "cadde", "hiddet", "şiddet"]:
+            return True
+    
+    # Special check for 'kk'
+    if 'kk' in token and 'kkir' not in token: # Exclude compound verbs like 'yekkirin'
+        return True
+
+    # 4. Turkish-like specific roots (the 'anlamlî' case)
+    # Use roots that are highly unlikely to be parts of valid Kurdish words
+    turkish_roots = [
+        "anlam", "yolcu", "onem", "isçi", "ogrenc", "ayakkab", "arkadas", "bakmak",
+        "karakol", "hastane", "postane", "belediye", "meydan", "kitaplık"
+    ]
+    for root in turkish_roots:
+        if root in token:
+            return True
+
+    return False
+
+async def process_all(mock_mode=False, suggestions_only=False):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("CREATE TABLE IF NOT EXISTS processed_tokens (surface TEXT PRIMARY KEY)")
     
-    cursor.execute("""
+    # Get the source ID for AI_SUGGESTION
+    cursor.execute("SELECT id FROM sources WHERE short_name = 'AI_SUGGESTION'")
+    suggestion_source_row = cursor.fetchone()
+    suggestion_source_id = suggestion_source_row[0] if suggestion_source_row else -1
+
+    count_query = """
         SELECT COUNT(DISTINCT normalized_surface) 
         FROM raw_tokens 
         WHERE normalized_surface NOT IN (SELECT surface FROM processed_tokens)
-    """)
+    """
+    if suggestions_only:
+        count_query += f" AND source_id = {suggestion_source_id}"
+    
+    cursor.execute(count_query)
     total_to_process = cursor.fetchone()[0]
     conn.close()
     
@@ -125,7 +182,7 @@ async def process_all(mock_mode=False):
     total_proper_nouns = 0
     
     if total_to_process == 0:
-        print("No new tokens to process.")
+        print(f"No {'new suggested' if suggestions_only else 'new'} tokens to process.")
         return
 
     print(f"Starting ingestion session: {total_to_process} unique tokens remaining.")
@@ -136,13 +193,19 @@ async def process_all(mock_mode=False):
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
             
-            cursor.execute(f"""
+            query = f"""
                 SELECT normalized_surface, MAX(full_sentence), MAX(source_id), COUNT(*) as freq, MAX(dictionary_entry)
                 FROM raw_tokens
                 WHERE normalized_surface NOT IN (SELECT surface FROM processed_tokens)
+            """
+            if suggestions_only:
+                query += f" AND source_id = {suggestion_source_id}"
+            
+            query += f"""
                 GROUP BY normalized_surface
                 LIMIT {BATCH_SIZE}
-            """)
+            """
+            cursor.execute(query)
             rows = cursor.fetchall()
             
             if not rows:
@@ -157,7 +220,15 @@ async def process_all(mock_mode=False):
             junk_skipped = 0
             for row in rows:
                 token, sentence, source_id, freq, dict_entry = row
-                is_junk = (len(token) < 2 or token.lower() in ["www", "http", "https"] or all(c in "0123456789. -_îî" for c in token))
+                
+                # Enhanced junk/foreign detection
+                is_junk = (
+                    len(token) < 2 or 
+                    token.lower() in ["www", "http", "https"] or 
+                    all(c in "0123456789. -_îî" for c in token) or
+                    is_likely_foreign(token)
+                )
+                
                 if is_junk:
                     cursor.execute("INSERT OR IGNORE INTO processed_tokens (surface) VALUES (?)", (token,))
                     junk_skipped += 1
@@ -178,6 +249,7 @@ async def process_all(mock_mode=False):
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
             processed_count = 0
+            batch_words = []
             batch_confidences = []
             errors = 0
             proper_nouns_in_batch = 0
@@ -229,6 +301,7 @@ async def process_all(mock_mode=False):
                         processed_count += 1
                         total_approved += 1
                         last_word_added = entry["word"]
+                        batch_words.append(entry["word"])
                 except Exception as e:
                     errors += 1
                     total_errors += 1
@@ -249,6 +322,8 @@ async def process_all(mock_mode=False):
             print(f"  Quality:   Conf: {avg_conf:.2f} | Junk: {junk_skipped} | Names: {proper_nouns_in_batch} | Errors: {errors}")
             print(f"  Database:  New: {processed_count} | Session Total: {total_approved}")
             print(f"  Last Word: '{last_word_added}'")
+            if batch_words:
+                print(f"  Approved:  {', '.join(batch_words)}")
             print("-" * 80)
 
             if batch_counter % 20 == 0 or remaining == 0:
@@ -265,10 +340,16 @@ async def process_all(mock_mode=False):
             await asyncio.sleep(0.5)
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Ingest Kurdish tokens using AI.")
+    parser.add_argument("--mock", action="store_true", help="Run in mock mode.")
+    parser.add_argument("--suggestions-only", action="store_true", help="Only process AI suggested replacements.")
+    args = parser.parse_args()
+
     print(">>> Windows Wake Lock Active: Preventing PC from sleeping during ingestion.")
     ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
     try:
-        asyncio.run(process_all(mock_mode=False))
+        asyncio.run(process_all(mock_mode=args.mock, suggestions_only=args.suggestions_only))
     finally:
         print(">>> Windows Wake Lock Released.")
         ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)

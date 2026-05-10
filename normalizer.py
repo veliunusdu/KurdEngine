@@ -14,7 +14,7 @@ def normalize_kurdish(text: str) -> str:
 
     # 2. Circumflex & specific char repair
     replacements = {
-        'ı': 'î', 'I': 'Î',
+        # 'ı': 'î', 'I': 'Î', # WARNING: This converts Turkish words to Kurdish-looking ones.
         'ę': 'ê', 'ẻ': 'ê', 'ė': 'ê',
         'į': 'î', 'ỉ': 'î', 'ị': 'î',
         'ų': 'û', 'ủ': 'û', 'ụ': 'û',
